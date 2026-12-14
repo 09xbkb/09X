@@ -665,6 +665,7 @@ var qrcode=function(){function i(t,r){function a(t,r){g=function(t){for(var r=ne
           <div class="convo-head">
             <button class="back" id="comm-back">←</button>
             <div><b id="comm-name"></b><span id="comm-sub"></span></div>
+            <button class="edit-btn" type="button" id="comm-copy" aria-label="Copy community link">Share</button>
             <button class="join" id="comm-join" style="margin-left:auto"></button>
           </div>
           <p id="comm-desc" style="padding:10px 16px 0;color:var(--dim);font-size:.85rem"></p>
@@ -1210,11 +1211,37 @@ function loadPreviews(){
 var buried=[];
 function echoDue(p){return p.echo_at&&new Date(p.echo_at)<=Date.now()}
 function fmtDay(d){return new Date(d).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'})}
-function deletePost(pid){
+function confirmPostDeletion(){
+  return new Promise(function(resolve){
+    var d=document.createElement('dialog'),f=document.createElement('form'),title=document.createElement('strong'),cancel=document.createElement('button'),submit=document.createElement('button');
+    d.className='xynx-confirm';d.setAttribute('aria-label','Delete post');
+    d.style.cssText='position:fixed;inset:0;margin:auto;max-width:min(90vw,340px);width:100%;padding:20px;border:1px solid var(--line);border-radius:16px;background:var(--card);color:var(--fg);z-index:1000';
+    f.method='dialog';f.style.cssText='display:grid;gap:12px';title.textContent='Delete this post for good?';
+    cancel.value='cancel';cancel.textContent='Cancel';cancel.className='edit-btn';cancel.autofocus=true;
+    submit.value='delete';submit.textContent='Delete post';submit.className='edit-btn';
+    f.append(title,cancel,submit);d.append(f);document.body.append(d);
+    d.addEventListener('close',function(){var approved=d.returnValue==='delete';d.remove();resolve(approved)},{once:true});
+    try{d.showModal()}catch(e){d.remove();toast('could not open the delete dialog. try again');resolve(false)}
+  });
+}
+async function deletePost(pid){
+  if(!me){toast('sign in to delete your post');return}
   var p=findPost(pid)||buried.find(function(x){return String(x.id)===String(pid)});
-  if(!p||!me||p.author!==me.id)return;
-  if(!confirm('delete this post for good?'))return;
-  sb.from('posts').delete().eq('id',pid).then(function(r){if(r.error){toast('delete failed');return}if(pinnedId(myProfile)===String(pid))myProfile.pinned_post=null;toast('deleted');loadFeed()});
+  if(p&&p.author!==me.id){toast('you can only delete your own posts');return}
+  if(!await confirmPostDeletion())return;
+  try{
+    var r=await sb.from('posts').delete().eq('id',pid).eq('author',me.id).select('id');
+    if(r.error){toast('delete failed: '+(r.error.message||'try again'));return}
+    if(!r.data||r.data.length!==1){toast('nothing was deleted. the post may be gone or deletion is not permitted');return}
+    posts=posts.filter(function(x){return String(x.id)!==String(pid)});
+    buried=buried.filter(function(x){return String(x.id)!==String(pid)});
+    delete pinCache[pid];
+    if(pinnedId(myProfile)===String(pid))myProfile.pinned_post=null;
+    var profile=profilesByHandle[myHandle.toLowerCase()];
+    if(pinnedId(profile)===String(pid))profile.pinned_post=null;
+    renderFeed();renderShorts();if(openChannel)renderChannelFeed();
+    toast('post deleted');loadFeed();
+  }catch(e){toast('delete failed. check your connection and try again')}
 }
 function buriedHTML(){
   if(!buried.length)return '';
@@ -2124,6 +2151,7 @@ function enterApp(u,silent){
   loadProfiles(function(){paintMyProfile();renderFeed();ensureXX()});loadFollows();loadReactions(function(){renderFeed()});loadBookmarks(function(){renderFeed()});loadNotifs();setInterval(loadNotifs,30000);
   loadBlocks(function(){renderFeed();renderShorts();loadOrbits()});loadFilters();callInit();
   if(!silent)toast('welcome to the network, '+myHandle);
+  openLinkedCommunity();
 }
 function paintMyProfile(){
   if(!myProfile)return;
@@ -2830,7 +2858,23 @@ function sendMsg(){
 }
 
 /* ---------- real communities ---------- */
-var comms=[],myMemberships={},openComm=null;
+var comms=[],myMemberships={},openComm=null,linkedCommunity=null;
+function openLinkedCommunity(){
+  var match=/^#community-([A-Za-z0-9-]{1,64})$/.exec(location.hash);
+  if(!me||!match)return;
+  linkedCommunity=match[1];go('comm');
+}
+window.addEventListener('hashchange',openLinkedCommunity);
+$('#comm-copy').addEventListener('click',async function(){
+  if(!openComm||!(/^[A-Za-z0-9-]{1,64}$/.test(String(openComm.id))))return;
+  var link='https://09xbkb.github.io/09X/xynxnet/#community-'+openComm.id;
+  try{await navigator.clipboard.writeText(link);toast('community link copied');return}catch(_){}
+  var d=document.createElement('dialog'),label=document.createElement('label'),input=document.createElement('input'),close=document.createElement('button');
+  label.textContent='Community link';input.type='url';input.readOnly=true;input.value=link;input.style.width='100%';
+  close.type='button';close.textContent='Done';close.onclick=function(){d.close()};
+  label.appendChild(input);d.append(label,close);document.body.appendChild(d);
+  d.addEventListener('close',function(){d.remove()},{once:true});d.showModal();input.select();
+});
 function loadComms(){
   Promise.all([
     sb.from('communities').select('*').order('created_at',{ascending:false}),
@@ -2847,6 +2891,12 @@ function loadComms(){
         +'<div class="meta"><span>'+(counts[c.id]||0)+' members · '+(c.type==='broadcast'?'📢 broadcast':'open')+'</span><button class="join'+(j?' joined':'')+'" data-join="'+c.id+'">'+(j?'in ✓':'join')+'</button></div>'
         +'</div></div>';
     }).join(''):'<div class="post" style="text-align:center;color:var(--faint);padding:34px 18px">no communities yet.<br>start the first one.</div>';
+    if(linkedCommunity&&curTab==='comm'){
+      var id=linkedCommunity;linkedCommunity=null;
+      if(rs[0].error){toast('could not load this community. try opening the link again');return}
+      if(!comms.some(function(c){return String(c.id)===id})){toast('community not found or unavailable');return}
+      openCommById(id);
+    }
   });
 }
 function openCommById(id){
